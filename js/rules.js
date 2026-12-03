@@ -686,6 +686,52 @@
     return { hand: remaining, taken };
   }
 
+  /**
+   * Claim-phase action list for one seat. 'pass' is added only when the seat
+   * has at least one real claim (chi / pong / mingkong / win).
+   */
+  function claimPromptActions(input) {
+    const hand = input.hand || [];
+    const discarded = input.discarded;
+    const seat = input.seat;
+    const discardSeat = input.discardSeat;
+    const fromAddKong = !!input.fromAddKong;
+    if (seat === discardSeat) return [];
+    const acts = [];
+    if (!fromAddKong && canPong(hand, discarded)) acts.push("pong");
+    if (!fromAddKong && canMingKong(hand, discarded)) acts.push("mingkong");
+    if (!fromAddKong && seat === nextSeat(discardSeat)) {
+      for (const pat of canFormChow(hand, discarded)) {
+        acts.push("chi:" + pat.join(","));
+      }
+    }
+    if (input.canWin) acts.push("win");
+    if (acts.length === 0) return [];
+    return ["pass"].concat(acts);
+  }
+
+  function shouldEnterClaimPhase(eligibleSeats) {
+    return Array.isArray(eligibleSeats) && eligibleSeats.length > 0;
+  }
+
+  /**
+   * Wait only for eligible seats. After a win is submitted, wait only for
+   * other eligible winners (一炮多響). Ineligible seats are ignored.
+   */
+  function mustWaitForClaims(input) {
+    if (input.deadlinePassed) return false;
+    const eligible = input.eligible || [];
+    const responded = new Set(input.responded || []);
+    const pending = eligible.filter((s) => !responded.has(s));
+    if (pending.length === 0) return false;
+    const submittedWins = input.submittedWins || [];
+    const canWinSeats = input.canWinSeats || [];
+    if (submittedWins.length > 0) {
+      return pending.some((s) => canWinSeats.includes(s));
+    }
+    return true;
+  }
+
   const api = {
     SUITS,
     WINDS,
@@ -733,6 +779,9 @@
     claimPriority,
     resolveClaims,
     takeTilesFromHand,
+    claimPromptActions,
+    shouldEnterClaimPhase,
+    mustWaitForClaims,
   };
   return api;
 });

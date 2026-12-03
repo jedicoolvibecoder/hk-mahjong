@@ -3,6 +3,7 @@
   const CFG = root.HKMJ_CONFIG;
   const TOKEN_KEY = "hkmj.playerToken";
   const NICK_KEY = "hkmj.nickname";
+  const SUBSCRIBE_TIMEOUT_MS = 2500;
 
   function randomToken() {
     const bytes = new Uint8Array(32);
@@ -68,26 +69,75 @@
   };
 
   let channel = null;
+  let currentTopic = null;
+  let currentHandler = null;
+  let joinInFlight = null;
 
+  function topicFor(code) {
+    return "mj-room-" + String(code).toUpperCase();
+  }
+
+  function attachHandlers(ch) {
+    ch.on("broadcast", { event: "sync" }, (payload) => {
+      if (typeof currentHandler === "function") currentHandler(payload.payload || payload);
+    });
+    ch.on("broadcast", { event: "presence" }, (payload) => {
+      if (typeof currentHandler === "function") currentHandler({ type: "presence", ...(payload.payload || {}) });
+    });
+  }
+
+  /**
+   * Join a room Broadcast channel once. Reuses the existing subscription when
+   * the room code is unchanged. Never leaves+resubscribes on poll or action.
+   * Subscribe is time-capped so callers must not hold a UI busy flag across it.
+   */
   async function joinChannel(code, onEvent) {
-    await leaveChannel();
-    const topic = "mj-room-" + String(code).toUpperCase();
-    channel = client.channel(topic, {
-      config: { broadcast: { self: false } },
-    });
-    channel.on("broadcast", { event: "sync" }, (payload) => {
-      if (typeof onEvent === "function") onEvent(payload.payload || payload);
-    });
-    channel.on("broadcast", { event: "presence" }, (payload) => {
-      if (typeof onEvent === "function") onEvent({ type: "presence", ...(payload.payload || {}) });
-    });
-    await new Promise((resolve, reject) => {
-      channel.subscribe((status) => {
-        if (status === "SUBSCRIBED") resolve(status);
-        else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") reject(new Error("即時頻道連接失敗：" + status));
+    if (!code) return null;
+    const topic = topicFor(code);
+    if (typeof onEvent === "function") currentHandler = onEvent;
+    if (channel && currentTopic === topic) {
+      const st = channel.state;
+      if (st !== "errored" && st !== "closed") {
+        return topic;
+      }
+      /* Socket dropped or subscribe failed — reconnect this room only. */
+    }
+    if (joinInFlight && currentTopic === topic) {
+      return joinInFlight;
+    }
+    const work = (async () => {
+      if (channel) {
+        await leaveChannel();
+      }
+      currentTopic = topic;
+      channel = client.channel(topic, {
+        config: { broadcast: { self: false } },
       });
-    });
-    return topic;
+      attachHandlers(channel);
+      await new Promise((resolve) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          resolve("TIMEOUT");
+        }, SUBSCRIBE_TIMEOUT_MS);
+        channel.subscribe((status) => {
+          if (settled) return;
+          if (status === "SUBSCRIBED" || status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") {
+            settled = true;
+            clearTimeout(timer);
+            resolve(status);
+          }
+        });
+      });
+      return topic;
+    })();
+    joinInFlight = work;
+    try {
+      return await work;
+    } finally {
+      if (joinInFlight === work) joinInFlight = null;
+    }
   }
 
   async function sendSync(info) {
@@ -103,12 +153,18 @@
   }
 
   async function leaveChannel() {
-    if (channel) {
+    const ch = channel;
+    channel = null;
+    currentTopic = null;
+    if (ch) {
       try {
-        await client.removeChannel(channel);
+        await client.removeChannel(ch);
       } catch (_) {}
-      channel = null;
     }
+  }
+
+  function joinedTopic() {
+    return currentTopic;
   }
 
   root.HKNet = {
@@ -121,6 +177,8 @@
     sendSync,
     sendPresence,
     leaveChannel,
+    joinedTopic,
+    SUBSCRIBE_TIMEOUT_MS,
     TOKEN_KEY,
     NICK_KEY,
   };

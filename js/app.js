@@ -18,6 +18,8 @@
   let claimTimer = null;
   let hbTimer = null;
   let pollTimer = null;
+  let loopGameId = null;
+  const POLL_MS = 2000;
 
   function qsRoom() {
     const u = new URL(location.href);
@@ -82,13 +84,19 @@
 
   function startLoops(gameId) {
     stopLoops();
+    loopGameId = gameId;
     hbTimer = setInterval(() => {
       Net.api.heartbeat(gameId).catch(() => {});
       Net.sendPresence({ type: "presence", at: Date.now() }).catch(() => {});
     }, 15000);
     pollTimer = setInterval(() => {
       refresh(true).catch(() => {});
-    }, 4000);
+    }, POLL_MS);
+  }
+
+  function ensureLoops(gameId) {
+    if (loopGameId === gameId && pollTimer) return;
+    startLoops(gameId);
   }
 
   function stopLoops() {
@@ -96,9 +104,18 @@
     if (pollTimer) clearInterval(pollTimer);
     if (claimTimer) clearTimeout(claimTimer);
     hbTimer = pollTimer = claimTimer = null;
+    loopGameId = null;
   }
 
-  async function applyState(data, opts) {
+  /* Join is fire-and-forget: never await subscribe on the action path (busy flag). */
+  function ensureChannel(code) {
+    if (!code) return;
+    Net.joinChannel(code, onBroadcast).catch(() => {
+      state.notice = "即時同步尚未連上，會改用定期更新。";
+    });
+  }
+
+  function applyState(data, opts) {
     if (!data || !data.game) return;
     state.game = data;
     state.screen = "table";
@@ -106,21 +123,15 @@
     const code = data.room && data.room.code;
     if (code) setRoomInUrl(code);
     if (!opts || !opts.silentRender) render();
-    if (code) {
-      try {
-        await Net.joinChannel(code, onBroadcast);
-      } catch (err) {
-        state.notice = "即時同步尚未連上，會改用定期更新。";
-      }
-    }
-    startLoops(data.game.id);
+    if (!opts || !opts.skipChannel) ensureChannel(code);
+    if (data.game && data.game.id) ensureLoops(data.game.id);
   }
 
   async function refresh(silent) {
     if (!state.game || !state.game.game) return;
     const data = await Net.api.getState(state.game.game.id);
     const prev = state.selected;
-    await applyState(data, { silentRender: !!silent });
+    applyState(data, { silentRender: !!silent, skipChannel: true });
     state.selected = prev;
     if (silent) render();
   }
@@ -132,7 +143,7 @@
   }
 
   async function afterAction(data) {
-    await applyState(data);
+    applyState(data);
     Net.sendSync({
       type: "refresh",
       gameId: data.game && data.game.id,
